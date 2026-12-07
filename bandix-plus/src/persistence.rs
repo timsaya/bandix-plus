@@ -93,12 +93,14 @@ impl PersistenceManager {
         let data_dir = data_dir.as_ref().to_path_buf();
         let iface_traffic_dir = data_dir.join("traffic").join("iface");
         let device_traffic_dir = data_dir.join("traffic").join("device");
+        let current_hour_path = data_dir.join("current_hour_state.json");
         fs::create_dir_all(&iface_traffic_dir)?;
         fs::create_dir_all(&device_traffic_dir)?;
+        let _ = cleanup_stale_atomic_temps(&current_hour_path);
         Ok(Self {
             policy_path: data_dir.join("policy_state.json"),
             devices_path: data_dir.join("devices_state.json"),
-            current_hour_path: data_dir.join("current_hour_state.json"),
+            current_hour_path,
             data_dir,
             iface_traffic_dir,
             device_traffic_dir,
@@ -331,6 +333,30 @@ fn write_json_atomic<T: Serialize>(path: &Path, data: &T) -> anyhow::Result<()> 
     }
 
     fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+fn cleanup_stale_atomic_temps(path: &Path) -> anyhow::Result<()> {
+    let Some(parent) = path.parent() else {
+        return Ok(());
+    };
+    let Some(file_stem) = path.file_stem().and_then(|name| name.to_str()) else {
+        return Ok(());
+    };
+    let prefix = format!("{file_stem}.tmp.");
+
+    for entry in fs::read_dir(parent)? {
+        let entry = entry?;
+        if !entry.file_type()?.is_file() {
+            continue;
+        }
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        if name.starts_with(&prefix) {
+            fs::remove_file(entry.path())?;
+        }
+    }
     Ok(())
 }
 
@@ -737,6 +763,23 @@ mod tests {
             down_v6_bps_min: 19,
             down_v6_bps_p95: 20,
         }
+    }
+
+    #[test]
+    fn stale_current_hour_temp_files_are_removed() {
+        let dir = std::env::temp_dir().join(format!("bandix-plus-persistence-test-{}", time_utils::now_millis()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("current_hour_state.json");
+        let stale = dir.join("current_hour_state.tmp.123");
+        let unrelated = dir.join("current_hour_state.json.tmp.456");
+        fs::write(&stale, b"stale").unwrap();
+        fs::write(&unrelated, b"keep").unwrap();
+
+        cleanup_stale_atomic_temps(&path).unwrap();
+
+        assert!(!stale.exists());
+        assert!(unrelated.exists());
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]

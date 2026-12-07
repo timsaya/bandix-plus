@@ -358,6 +358,11 @@ impl AggregatedBucket {
 }
 
 const HISTOGRAM_MAX_HOURS: usize = 366 * 24;
+// Current-hour points are used to calculate hourly aggregates. Keeping one
+// point per second for every device makes the in-memory state grow with the
+// number of devices and can exhaust the router before the hour rolls over.
+// Ten-second samples preserve the hourly trend while bounding this state.
+const CURRENT_HOUR_SAMPLE_INTERVAL_MS: u64 = 10_000;
 
 #[derive(Debug, Default)]
 pub struct HistogramHistory {
@@ -403,7 +408,23 @@ impl HistogramHistory {
                 });
             }
         }
-        for dev in &snapshot.devices {
+        let online_devices: HashSet<DeviceSeriesKey> = snapshot
+            .devices
+            .iter()
+            .filter(|dev| dev.online)
+            .map(|dev| DeviceSeriesKey {
+                ifindex: dev.ifindex,
+                mac: dev.mac.clone(),
+            })
+            .collect();
+
+        // Offline rows are retained in the snapshot for the device list, but
+        // they have no new traffic sample. Dropping their current-hour series
+        // prevents historical devices from receiving a zero-valued point on
+        // every collection tick.
+        self.current_hour_device.retain(|key, _| online_devices.contains(key));
+
+        for dev in snapshot.devices.iter().filter(|dev| dev.online) {
             let key = DeviceSeriesKey {
                 ifindex: dev.ifindex,
                 mac: dev.mac.clone(),
@@ -521,7 +542,7 @@ impl HistogramHistory {
         let (cur_start, _) = hourly_bucket_local(*cur_hour);
         let (new_start, _) = hourly_bucket_local(ts_ms);
         if cur_start == new_start {
-            points.push(HistoryPoint {
+            push_current_hour_point(points, HistoryPoint {
                 ts_ms,
                 metrics: *metrics,
                 cumulative: CounterQuad::default(),
@@ -559,7 +580,7 @@ impl HistogramHistory {
         let (cur_start, _) = hourly_bucket_local(*cur_hour);
         let (new_start, _) = hourly_bucket_local(ts_ms);
         if cur_start == new_start {
-            points.push(HistoryPoint {
+            push_current_hour_point(points, HistoryPoint {
                 ts_ms,
                 metrics: *metrics,
                 cumulative: CounterQuad::default(),
@@ -733,7 +754,25 @@ fn normalize_current_hour_points(
         return None;
     }
 
-    Some((hour_start_ts_ms, restored))
+    Some((hour_start_ts_ms, sample_current_hour_points(restored)))
+}
+
+fn push_current_hour_point(points: &mut Vec<HistoryPoint>, point: HistoryPoint) {
+    let should_push = points
+        .last()
+        .map(|last| point.ts_ms.saturating_sub(last.ts_ms) >= CURRENT_HOUR_SAMPLE_INTERVAL_MS)
+        .unwrap_or(true);
+    if should_push {
+        points.push(point);
+    }
+}
+
+fn sample_current_hour_points(points: Vec<HistoryPoint>) -> Vec<HistoryPoint> {
+    let mut sampled = Vec::with_capacity(points.len().min(360));
+    for point in points {
+        push_current_hour_point(&mut sampled, point);
+    }
+    sampled
 }
 
 fn points_to_bucket(start_ms: u64, points: &[HistoryPoint]) -> AggregatedBucket {
@@ -827,6 +866,9 @@ impl TrafficHistory {
         }
 
         for dev in &snapshot.devices {
+            if !dev.online {
+                continue;
+            }
             let key = DeviceSeriesKey {
                 ifindex: dev.ifindex,
                 mac: dev.mac.clone(),
@@ -1399,7 +1441,8 @@ mod aggregated_bucket_tests {
 #[cfg(test)]
 mod boundary_tests {
     use super::{
-        daily_bucket_local, hourly_bucket_local, AggregateBucket, AggregatedBucket, CounterQuad, CurrentHourPointState, HistogramHistory,
+        daily_bucket_local, hourly_bucket_local, AggregateBucket, AggregatedBucket, CounterQuad, CurrentHourPointState, DeviceListItem,
+        HistogramHistory, SnapshotData,
     };
     use chrono::{Local, TimeZone};
 
@@ -1555,5 +1598,55 @@ mod boundary_tests {
 
         let (iface_cum, _) = h.cumulative_from_all();
         assert!(iface_cum.get(&7).is_none());
+    }
+
+    fn device(online: bool) -> DeviceListItem {
+        DeviceListItem {
+            ifindex: 3,
+            logical_iface: "br-lan.1".to_string(),
+            subnet: "192.168.1.0/24".to_string(),
+            ipv4: vec!["192.168.1.2".to_string()],
+            ipv6: Vec::new(),
+            mac: "aa:bb:cc:dd:ee:ff".to_string(),
+            hostname: "test-device".to_string(),
+            metrics: CounterQuad::default(),
+            cumulative: CounterQuad::default(),
+            online,
+            last_seen_ms: 0,
+            neighbor_state: None,
+        }
+    }
+
+    #[test]
+    fn offline_devices_do_not_create_current_hour_points() {
+        let mut history = HistogramHistory::new();
+        let snapshot = SnapshotData {
+            timestamp_ms: Local.with_ymd_and_hms(2024, 1, 15, 10, 0, 0).unwrap().timestamp_millis() as u64,
+            interfaces: Vec::new(),
+            devices: vec![device(false)],
+        };
+
+        history.ingest_snapshot_collect_completed(&snapshot);
+
+        assert!(history.export_current_hour_state().device.is_empty());
+    }
+
+    #[test]
+    fn current_hour_device_points_are_sampled() {
+        let mut history = HistogramHistory::new();
+        let start = Local.with_ymd_and_hms(2024, 1, 15, 10, 0, 0).unwrap().timestamp_millis() as u64;
+
+        for second in 0..60 {
+            let snapshot = SnapshotData {
+                timestamp_ms: start + second * 1_000,
+                interfaces: Vec::new(),
+                devices: vec![device(true)],
+            };
+            history.ingest_snapshot_collect_completed(&snapshot);
+        }
+
+        let state = history.export_current_hour_state();
+        assert_eq!(state.device.len(), 1);
+        assert!(state.device[0].points.len() <= 7);
     }
 }
