@@ -182,7 +182,7 @@ impl PersistenceManager {
             schema_version: CURRENT_HOUR_SCHEMA_VERSION,
             state: PersistedCurrentHourState { iface, device },
         };
-        write_json_atomic(&self.current_hour_path, &data)
+        write_current_hour_atomic(&self.current_hour_path, &data)
     }
 
     pub fn load_current_hour_histogram(
@@ -316,21 +316,37 @@ impl PersistenceManager {
 }
 
 fn write_json_atomic<T: Serialize>(path: &Path, data: &T) -> anyhow::Result<()> {
+    let tmp = path.with_extension(format!("tmp.{}", time_utils::now_millis()));
+    write_json_via_temp(path, data, &tmp)
+}
+
+fn write_current_hour_atomic(path: &Path, data: &PersistedCurrentHourFile) -> anyhow::Result<()> {
+    // Periodic saves and device deletion can both hold a histogram read lock.
+    static WRITER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = WRITER.lock().unwrap_or_else(|err| err.into_inner());
+    let tmp = path.with_extension("tmp");
+    let result = write_json_via_temp(path, data, &tmp);
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
+}
+
+fn write_json_via_temp<T: Serialize>(path: &Path, data: &T, tmp: &Path) -> anyhow::Result<()> {
     let Some(parent) = path.parent() else {
         anyhow::bail!("invalid path without parent: {}", path.display());
     };
     fs::create_dir_all(parent)?;
 
-    let tmp = path.with_extension(format!("tmp.{}", time_utils::now_millis()));
     let payload = serde_json::to_vec_pretty(data)?;
 
     {
-        let mut f = File::create(&tmp)?;
+        let mut f = File::create(tmp)?;
         f.write_all(&payload)?;
         f.sync_all()?;
     }
 
-    fs::rename(&tmp, path)?;
+    fs::rename(tmp, path)?;
     Ok(())
 }
 
